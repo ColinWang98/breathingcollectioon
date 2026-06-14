@@ -65,6 +65,7 @@ a = Analysis(
         "openpyxl",
         "matplotlib",
         "matplotlib.backends.backend_tkagg",
+        "pylsl",
     ],
     hookspath=[],
     hooksconfig={},
