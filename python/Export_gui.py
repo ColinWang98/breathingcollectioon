@@ -38,6 +38,11 @@ HOLD_WINDOW_SAMPLES = max(3, int(0.5 * 1000 / SAMPLE_PERIOD_MS))
 HOLD_MIN_COUNT = 1
 BREATHING_CALIBRATION_MIN_SAMPLES = 64
 CALIBRATION_PLOT_STATE = "屏住呼吸"
+SHIMMER_TARGET_ID = "662E"
+SHIMMER_PRECHECK_TIMEOUT = 2.0
+SHIMMER_CONSENSYS_LIBLSL = r"D:\Consensys_v2.0.23\Consensys_lib"
+SHIMMER_STATUS_NOT_CHECKED = "Shimmer 未校验"
+SHIMMER_STATUS_NO_DATA = "Shimmer 未收到数据"
 
 STATE_COLORS = {
     "前进": "#1f77b4",
@@ -58,9 +63,11 @@ calibration_running = False
 
 force_values = []
 data_log = []
+shimmer_data_log = []
 sensor_queue = deque(maxlen=100)
 udp_queue = deque(maxlen=100)
 plot_queue = deque(maxlen=PLOT_MAX_POINTS)
+shimmer_plot_queue = deque(maxlen=PLOT_MAX_POINTS)
 
 previous_average = None
 current_state = None
@@ -68,6 +75,10 @@ state_start_time = None
 state_count = 0
 last_sent_state = None
 hold_count = 0
+session_start_time = None
+shimmer_precheck = None
+shimmer_channel_names = []
+shimmer_status_message = SHIMMER_STATUS_NOT_CHECKED
 
 
 @dataclass
@@ -79,6 +90,17 @@ class CalibrationProfile:
     hold_range: float
     median_amplitude: float
     source: str = "personal"
+
+
+@dataclass
+class ShimmerPrecheckResult:
+    ok: bool
+    message: str
+    stream_name: str = ""
+    channel_names: list = field(default_factory=list)
+    sample: list | None = None
+    sample_timestamp: float | None = None
+    stream_info: object | None = None
 
 
 @dataclass
@@ -320,6 +342,131 @@ def format_calibration_summary(profile):
     )
 
 
+def _safe_stream_text(stream_info):
+    parts = []
+    for attr_name in ("name", "type", "source_id", "hostname"):
+        attr = getattr(stream_info, attr_name, None)
+        if not attr:
+            continue
+        try:
+            value = attr()
+        except Exception:
+            value = ""
+        if value:
+            parts.append(str(value))
+    return " ".join(parts)
+
+
+def _score_shimmer_stream(stream_info):
+    text = _safe_stream_text(stream_info).lower()
+    if "shimmer_662e" in text:
+        return 30
+    if "662e" in text and "shimmer" in text:
+        return 25
+    if "662e" in text:
+        return 20
+    if "shimmer" in text:
+        return 10
+    return 0
+
+
+def select_shimmer_stream(streams):
+    candidates = [(stream, _score_shimmer_stream(stream)) for stream in streams]
+    candidates = [candidate for candidate in candidates if candidate[1] > 0]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda candidate: candidate[1])[0]
+
+
+def _node_is_empty(node):
+    empty = getattr(node, "empty", None)
+    if empty is None:
+        return False
+    try:
+        return bool(empty())
+    except Exception:
+        return False
+
+
+def extract_lsl_channel_names(stream_info):
+    try:
+        channel_count = int(stream_info.channel_count())
+    except Exception:
+        channel_count = 0
+
+    labels = []
+    try:
+        channel = stream_info.desc().child("channels").child("channel")
+        while channel is not None and not _node_is_empty(channel):
+            label = channel.child_value("label")
+            labels.append(label.strip() if label else "")
+            channel = channel.next_sibling()
+    except Exception:
+        labels = []
+
+    names = []
+    for index in range(channel_count):
+        label = labels[index] if index < len(labels) else ""
+        names.append(label or f"Channel_{index + 1}")
+    return names
+
+
+def load_pylsl_api():
+    if os.name == "nt" and os.path.isdir(SHIMMER_CONSENSYS_LIBLSL):
+        try:
+            os.add_dll_directory(SHIMMER_CONSENSYS_LIBLSL)
+        except (AttributeError, OSError):
+            pass
+    import pylsl
+
+    return pylsl
+
+
+def precheck_shimmer_lsl(resolve_streams=None, inlet_factory=None, timeout=SHIMMER_PRECHECK_TIMEOUT):
+    try:
+        pylsl = None
+        if resolve_streams is None:
+            pylsl = load_pylsl_api()
+            resolve_streams = lambda wait: pylsl.resolve_streams(wait_time=wait)
+
+        streams = resolve_streams(timeout)
+        stream_info = select_shimmer_stream(streams)
+        if stream_info is None:
+            return ShimmerPrecheckResult(False, "No Shimmer LSL stream found.")
+
+        if inlet_factory is None:
+            pylsl = pylsl or load_pylsl_api()
+            inlet_factory = pylsl.StreamInlet
+
+        inlet = inlet_factory(stream_info)
+        sample, sample_timestamp = inlet.pull_sample(timeout=timeout)
+        if sample is None:
+            name = _safe_stream_text(stream_info) or "Shimmer stream"
+            return ShimmerPrecheckResult(False, f"{name}: no sample received.", stream_info=stream_info)
+
+        channel_names = extract_lsl_channel_names(stream_info)
+        stream_name = getattr(stream_info, "name", lambda: "Shimmer")()
+        return ShimmerPrecheckResult(
+            ok=True,
+            message=f"Shimmer stream ready: {stream_name}",
+            stream_name=stream_name,
+            channel_names=channel_names,
+            sample=list(sample),
+            sample_timestamp=sample_timestamp,
+            stream_info=stream_info,
+        )
+    except Exception as exc:
+        return ShimmerPrecheckResult(False, f"Shimmer precheck failed: {exc}")
+
+
+def send_udp_signal(signal):
+    if sock:
+        try:
+            sock.sendto(str(signal).encode(), (UDP_IP, UDP_PORT))
+        except Exception:
+            pass
+
+
 def smoothing_window_from_level(level):
     level = max(0, min(10, int(level)))
     if level == 0:
@@ -348,10 +495,13 @@ def export_data():
     with state_lock:
         pid = participant_id
         log = list(data_log)
+        shimmer_log = list(shimmer_data_log)
+        shimmer_channels = list(shimmer_channel_names)
+        shimmer_status = shimmer_status_message
         state = current_state
         start_time = state_start_time
 
-    if not log:
+    if not log and not shimmer_log and shimmer_status == SHIMMER_STATUS_NOT_CHECKED:
         return None
 
     if state and start_time:
@@ -365,14 +515,29 @@ def export_data():
     os.makedirs(EXPORT_DIR, exist_ok=True)
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     excel_file = os.path.join(EXPORT_DIR, f"force_data_{pid}_{timestamp_str}.xlsx")
-    df = pd.DataFrame(log)
-    df.columns = [
+    godirect_columns = [
         f"Participant_{pid}_Timestamp",
         f"Participant_{pid}_Force (N)",
         f"Participant_{pid}_State",
         f"Participant_{pid}_State Duration (s)",
     ]
-    df.to_excel(excel_file, index=False)
+    godirect_df = pd.DataFrame(log)
+    if log:
+        godirect_df.columns = godirect_columns
+    else:
+        godirect_df = pd.DataFrame(columns=godirect_columns)
+
+    if shimmer_log:
+        shimmer_df = pd.DataFrame(shimmer_log)
+    else:
+        channels = shimmer_channels or [""]
+        shimmer_df = pd.DataFrame(
+            [{"Status": shimmer_status or SHIMMER_STATUS_NO_DATA, "Channel": channel} for channel in channels]
+        )
+
+    with pd.ExcelWriter(excel_file, engine="openpyxl") as writer:
+        godirect_df.to_excel(writer, sheet_name="GoDirect", index=False)
+        shimmer_df.to_excel(writer, sheet_name="Shimmer", index=False)
     return excel_file
 
 
@@ -471,23 +636,51 @@ def send_udp_thread():
             continue
 
         signal = udp_queue.popleft()
-        if sock:
-            try:
-                sock.sendto(str(signal).encode(), (UDP_IP, UDP_PORT))
-            except Exception:
-                pass
+        send_udp_signal(signal)
 
 
-def acquisition_thread(participant_id_value, status_callback, error_callback, done_callback):
+def append_shimmer_sample(sample, timestamp_str, elapsed_time, channel_names):
+    row = {"Timestamp": timestamp_str, "Elapsed (s)": elapsed_time}
+    for index, value in enumerate(sample):
+        channel = channel_names[index] if index < len(channel_names) else f"Channel_{index + 1}"
+        row[channel] = value
+    shimmer_data_log.append(row)
+    shimmer_plot_queue.append((elapsed_time, row))
+
+
+def shimmer_acquisition_thread(precheck_result, start_monotonic):
+    global shimmer_status_message
+
+    if not precheck_result or not precheck_result.ok or precheck_result.stream_info is None:
+        return
+
+    try:
+        pylsl = load_pylsl_api()
+        inlet = pylsl.StreamInlet(precheck_result.stream_info)
+        channel_names = precheck_result.channel_names or extract_lsl_channel_names(precheck_result.stream_info)
+        shimmer_status_message = f"Shimmer 采集中: {precheck_result.stream_name}"
+        while running:
+            sample, _sample_timestamp = inlet.pull_sample(timeout=0.05)
+            if sample is None:
+                continue
+            timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            append_shimmer_sample(list(sample), timestamp_str, time.time() - start_monotonic, channel_names)
+    except Exception as exc:
+        shimmer_status_message = f"Shimmer 采集中断: {exc}"
+
+
+def acquisition_thread(participant_id_value, status_callback, error_callback, done_callback, shimmer_result=None):
     global participant_id, running, device_ready, sock, force_index
     global previous_average, current_state, state_start_time
     global state_count, last_sent_state, hold_count
+    global session_start_time, shimmer_status_message
 
     participant_id = participant_id_value or "unknown"
     running = True
     device_ready = False
     force_values.clear()
     data_log.clear()
+    shimmer_data_log.clear()
     previous_average = None
     current_state = None
     state_start_time = None
@@ -497,8 +690,10 @@ def acquisition_thread(participant_id_value, status_callback, error_callback, do
     sensor_queue.clear()
     udp_queue.clear()
     plot_queue.clear()
+    shimmer_plot_queue.clear()
 
-    processor = sender = None
+    processor = sender = shimmer_worker = None
+    collection_started = False
     try:
         if not GDX_AVAILABLE or gdx_device is None:
             raise RuntimeError("设备未连接，请先点击“连接设备”。")
@@ -515,7 +710,10 @@ def acquisition_thread(participant_id_value, status_callback, error_callback, do
             force_index = 0
 
         gdx_device.start(period=SAMPLE_PERIOD_MS)
+        send_udp_signal("START")
+        collection_started = True
         device_ready = True
+        session_start_time = datetime.now()
         status_callback("采集中...")
 
         processor = threading.Thread(target=process_data_thread, daemon=True)
@@ -524,6 +722,14 @@ def acquisition_thread(participant_id_value, status_callback, error_callback, do
         sender.start()
 
         t0 = time.time()
+        if shimmer_result and shimmer_result.ok and shimmer_result.stream_info is not None:
+            shimmer_worker = threading.Thread(target=shimmer_acquisition_thread, args=(shimmer_result, t0), daemon=True)
+            shimmer_worker.start()
+        elif shimmer_result and shimmer_result.ok:
+            shimmer_status_message = "Shimmer 已校验，但缺少 stream 信息，本次未启用"
+        else:
+            shimmer_status_message = "Shimmer 未启用，本次仅采集 Go Direct"
+
         while running and gdx_device:
             measurements = gdx_device.read()
             if measurements and measurements[force_index] != "NAN":
@@ -537,11 +743,15 @@ def acquisition_thread(participant_id_value, status_callback, error_callback, do
     finally:
         device_ready = False
         running = False
+        if collection_started:
+            send_udp_signal("STOP")
         time.sleep(0.15)
         if processor and processor.is_alive():
             processor.join(timeout=1)
         if sender and sender.is_alive():
             sender.join(timeout=1)
+        if shimmer_worker and shimmer_worker.is_alive():
+            shimmer_worker.join(timeout=1)
         if gdx_device:
             try:
                 gdx_device.stop()
@@ -607,6 +817,7 @@ class ExportApp:
         self.acq_thread = None
         self.connect_thread = None
         self.calibration_thread = None
+        self.shimmer_precheck_thread = None
         self.after_id = None
 
         if not GDX_AVAILABLE:
@@ -641,6 +852,8 @@ class ExportApp:
         self.btn_open_folder.pack(side=tk.LEFT, padx=4)
         self.btn_calibrate = ttk.Button(top, text="校准阈值", command=self._on_calibrate)
         self.btn_calibrate.pack(side=tk.LEFT, padx=4)
+        self.btn_check_shimmer = ttk.Button(top, text="校验 Shimmer", command=self._on_check_shimmer)
+        self.btn_check_shimmer.pack(side=tk.LEFT, padx=4)
 
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(top, textvariable=self.status_var).pack(side=tk.LEFT, padx=(16, 0))
@@ -678,6 +891,18 @@ class ExportApp:
         self.calibration_var = tk.StringVar(value="未校准，使用默认阈值")
         ttk.Label(state_frame, textvariable=self.calibration_var).pack(side=tk.RIGHT, padx=(0, 12))
 
+        shimmer_frame = ttk.LabelFrame(self.root, text="Shimmer3 662E", padding=8)
+        shimmer_frame.pack(fill=tk.BOTH, expand=False, padx=8, pady=(0, 8))
+        self.shimmer_status_var = tk.StringVar(value=SHIMMER_STATUS_NOT_CHECKED)
+        ttk.Label(shimmer_frame, textvariable=self.shimmer_status_var).pack(anchor=tk.W)
+        self.shimmer_channel_listbox = tk.Listbox(
+            shimmer_frame,
+            selectmode=tk.MULTIPLE,
+            height=4,
+            exportselection=False,
+        )
+        self.shimmer_channel_listbox.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8), pady=(8, 0))
+
         try:
             import matplotlib
 
@@ -702,6 +927,15 @@ class ExportApp:
             self.canvas = FigureCanvasTkAgg(self.fig, master=self.root)
             self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
 
+            self.shimmer_fig = Figure(figsize=(6, 2), dpi=100)
+            self.shimmer_ax = self.shimmer_fig.add_subplot(111)
+            self.shimmer_ax.set_xlabel("Time (s)")
+            self.shimmer_ax.set_title("Shimmer Live")
+            self.shimmer_ax.grid(True, alpha=0.3)
+            self.shimmer_lines = {}
+            self.shimmer_canvas = FigureCanvasTkAgg(self.shimmer_fig, master=shimmer_frame)
+            self.shimmer_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+
         log_frame = ttk.LabelFrame(self.root, text="BLE Log", padding=8)
         log_frame.pack(fill=tk.BOTH, expand=False, padx=8, pady=(0, 8))
         self.log_text = scrolledtext.ScrolledText(log_frame, height=8, state=tk.DISABLED, wrap=tk.WORD)
@@ -725,6 +959,50 @@ class ExportApp:
         self.log_text.config(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
         self.log_text.config(state=tk.DISABLED)
+
+    def _on_check_shimmer(self):
+        if running:
+            messagebox.showwarning("提示", "采集中无法校验 Shimmer，请先停止采集。")
+            return
+        if self.shimmer_precheck_thread and self.shimmer_precheck_thread.is_alive():
+            messagebox.showinfo("提示", "Shimmer 校验正在进行。")
+            return
+
+        self.shimmer_status_var.set("正在校验 Shimmer...")
+        self.btn_check_shimmer.config(state=tk.DISABLED)
+        self._append_log("Shimmer precheck requested.")
+        self.shimmer_precheck_thread = threading.Thread(target=self._shimmer_precheck_worker, daemon=True)
+        self.shimmer_precheck_thread.start()
+
+    def _shimmer_precheck_worker(self):
+        result = precheck_shimmer_lsl()
+        self.root.after(0, lambda: self._finalize_shimmer_precheck(result))
+
+    def _populate_shimmer_channels(self, channels):
+        self.shimmer_channel_listbox.delete(0, tk.END)
+        for channel in channels:
+            self.shimmer_channel_listbox.insert(tk.END, channel)
+        for index in range(min(4, len(channels))):
+            self.shimmer_channel_listbox.selection_set(index)
+
+    def _finalize_shimmer_precheck(self, result):
+        global shimmer_precheck, shimmer_channel_names, shimmer_status_message
+
+        shimmer_precheck = result
+        shimmer_channel_names = list(result.channel_names)
+        if result.ok:
+            shimmer_status_message = (
+                f"Shimmer ready: {result.stream_name}, {len(result.channel_names)} channel(s)"
+            )
+            self.shimmer_status_var.set(shimmer_status_message)
+            self._populate_shimmer_channels(result.channel_names)
+            self._append_log(shimmer_status_message)
+        else:
+            shimmer_status_message = SHIMMER_STATUS_NO_DATA
+            self.shimmer_status_var.set(f"{SHIMMER_STATUS_NO_DATA}: {result.message}")
+            self._populate_shimmer_channels([])
+            self._append_log(f"Shimmer precheck failed: {result.message}")
+        self.btn_check_shimmer.config(state=tk.NORMAL)
 
     def _on_connect(self):
         global connected
@@ -843,6 +1121,7 @@ class ExportApp:
         if hasattr(self, "status_var"):
             self.status_var.set("校准中...")
         self._append_log("Calibration started: collecting natural breathing.")
+        send_udp_signal(0)
 
         if hasattr(self, "root"):
             self.calibration_thread = threading.Thread(target=self._calibration_worker, daemon=True)
@@ -913,6 +1192,13 @@ class ExportApp:
         self.btn_calibrate.config(state=tk.DISABLED)
         self.export_path_var.set("")
 
+        active_shimmer = shimmer_precheck if shimmer_precheck and shimmer_precheck.ok else None
+        if hasattr(self, "log_text"):
+            if active_shimmer:
+                self._append_log(f"Shimmer enabled for this session: {active_shimmer.stream_name}")
+            else:
+                self._append_log("Shimmer not enabled for this session; collecting Go Direct only.")
+
         def status(message):
             self.status_var.set(message)
 
@@ -924,7 +1210,7 @@ class ExportApp:
 
         self.acq_thread = threading.Thread(
             target=acquisition_thread,
-            args=(pid, status, on_error, on_done),
+            args=(pid, status, on_error, on_done, active_shimmer),
             daemon=True,
         )
         self.acq_thread.start()
@@ -939,6 +1225,10 @@ class ExportApp:
         self.btn_start.config(state=tk.NORMAL)
         self.btn_stop.config(state=tk.DISABLED)
         self.btn_export.config(state=tk.NORMAL)
+        if hasattr(self, "btn_check_shimmer"):
+            self.btn_check_shimmer.config(state=tk.NORMAL)
+        if hasattr(self, "shimmer_status_var"):
+            self.shimmer_status_var.set(shimmer_status_message)
         self.btn_calibrate.config(text="重新校准" if calibration_profile else "校准阈值", state=tk.NORMAL)
         if error:
             self.status_var.set("错误")
@@ -984,6 +1274,54 @@ class ExportApp:
         self._update_ui()
         self.after_id = self.root.after(PLOT_UPDATE_MS, self._schedule_update)
 
+    def _selected_shimmer_channels(self):
+        channels = list(shimmer_channel_names)
+        listbox = getattr(self, "shimmer_channel_listbox", None)
+        if not listbox or not channels:
+            return channels[:4]
+
+        selected = [channels[index] for index in listbox.curselection() if index < len(channels)]
+        return selected or channels[:4]
+
+    def _update_shimmer_ui(self):
+        if hasattr(self, "shimmer_status_var"):
+            self.shimmer_status_var.set(shimmer_status_message)
+
+        canvas = getattr(self, "shimmer_canvas", None)
+        shimmer_ax = getattr(self, "shimmer_ax", None)
+        shimmer_lines = getattr(self, "shimmer_lines", None)
+        if not canvas or not shimmer_ax or shimmer_lines is None:
+            return
+
+        points = list(shimmer_plot_queue)
+        selected_channels = self._selected_shimmer_channels()
+        for channel, line in shimmer_lines.items():
+            if channel not in selected_channels:
+                line.set_data([], [])
+
+        if not points or not selected_channels:
+            canvas.draw_idle()
+            return
+
+        t_values = [point[0] for point, _row in points]
+        for channel in selected_channels:
+            if channel not in shimmer_lines:
+                (shimmer_lines[channel],) = shimmer_ax.plot([], [], linewidth=1.1, label=channel)
+            y_values = [row.get(channel) for _elapsed, row in points]
+            valid_points = [(x, y) for x, y in zip(t_values, y_values) if isinstance(y, (int, float))]
+            if not valid_points:
+                shimmer_lines[channel].set_data([], [])
+                continue
+            x_data, y_data = zip(*valid_points)
+            shimmer_lines[channel].set_data(x_data, y_data)
+
+        t_max = max(t_values)
+        shimmer_ax.set_xlim(max(0, t_max - 30), t_max + 0.5)
+        shimmer_ax.relim()
+        shimmer_ax.autoscale_view(scalex=False, scaley=True)
+        shimmer_ax.legend(loc="upper right", fontsize=8)
+        canvas.draw_idle()
+
     def _update_ui(self):
         with state_lock:
             state = current_state or "--"
@@ -1010,6 +1348,7 @@ class ExportApp:
             t_max = max(t_values)
             self.ax.set_xlim(max(0, t_max - 30), t_max + 0.5)
             self.canvas.draw_idle()
+        self._update_shimmer_ui()
 
     def run(self):
         if not GDX_AVAILABLE:

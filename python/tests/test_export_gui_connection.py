@@ -36,6 +36,71 @@ class FakeDevice:
         return self.headers
 
 
+class FakeLslChannel:
+    def __init__(self, label):
+        self.label = label
+        self.next_channel = None
+
+    def child_value(self, name):
+        return self.label if name == "label" else ""
+
+    def next_sibling(self):
+        return self.next_channel or FakeLslEmptyNode()
+
+
+class FakeLslEmptyNode:
+    def empty(self):
+        return True
+
+
+class FakeLslChannels:
+    def __init__(self, labels):
+        self.labels = labels
+
+    def child(self, name):
+        if name != "channel" or not self.labels:
+            return FakeLslEmptyNode()
+        channels = [FakeLslChannel(label) for label in self.labels]
+        for current, next_channel in zip(channels, channels[1:]):
+            current.next_channel = next_channel
+        return channels[0]
+
+
+class FakeLslDesc:
+    def __init__(self, labels):
+        self.labels = labels
+
+    def child(self, name):
+        if name == "channels":
+            return FakeLslChannels(self.labels)
+        return FakeLslEmptyNode()
+
+
+class FakeLslStreamInfo:
+    def __init__(self, name, labels=None, channel_count=None):
+        self._name = name
+        self.labels = [] if labels is None else labels
+        self._channel_count = channel_count or len(self.labels)
+
+    def name(self):
+        return self._name
+
+    def channel_count(self):
+        return self._channel_count
+
+    def desc(self):
+        return FakeLslDesc(self.labels)
+
+
+class FakeLslInlet:
+    def __init__(self, info, sample=None):
+        self.info = info
+        self.sample = sample or [1.0] * info.channel_count()
+
+    def pull_sample(self, timeout=0.0):
+        return self.sample, 12.5
+
+
 class ConnectDeviceTests(unittest.TestCase):
     def tearDown(self):
         try:
@@ -425,6 +490,72 @@ class ConnectDeviceTests(unittest.TestCase):
         self.assertEqual(export_gui.smoothing_window, 7)
         app.smoothing_label_var.set.assert_called_once()
 
+    def test_acquisition_sends_start_after_device_start_and_stop_on_exit(self):
+        class AcquisitionDevice:
+            def __init__(self):
+                self.calls = []
+
+            def enabled_sensor_info(self):
+                return ["Force (N)"]
+
+            def start(self, period=None):
+                self.calls.append(("start", period))
+
+            def read(self):
+                export_gui.running = False
+                return None
+
+            def stop(self):
+                self.calls.append(("stop",))
+
+        fake_device = AcquisitionDevice()
+        fake_sock = mock.Mock()
+        statuses = []
+        errors = []
+        done_paths = []
+
+        export_gui.GDX_AVAILABLE = True
+        export_gui.gdx_device = fake_device
+        export_gui.sock = fake_sock
+        export_gui.calibration_running = False
+        export_gui.running = False
+
+        class ImmediateThread:
+            def __init__(self, target=None, daemon=None):
+                self.target = target
+
+            def start(self):
+                if self.target:
+                    self.target()
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                pass
+
+        with mock.patch.object(export_gui.threading, "Thread", ImmediateThread):
+            with mock.patch.object(export_gui, "process_data_thread", lambda: None):
+                with mock.patch.object(export_gui, "send_udp_thread", lambda: None):
+                    with mock.patch.object(export_gui, "export_data", return_value="export.xlsx"):
+                        with mock.patch.object(export_gui.time, "sleep", lambda _: None):
+                            export_gui.acquisition_thread(
+                                "p01",
+                                statuses.append,
+                                errors.append,
+                                done_paths.append,
+                            )
+
+        self.assertEqual(errors, [])
+        self.assertEqual(done_paths, ["export.xlsx"])
+        self.assertEqual(fake_device.calls, [("start", export_gui.SAMPLE_PERIOD_MS), ("stop",)])
+        self.assertEqual(
+            fake_sock.sendto.call_args_list,
+            [
+                mock.call(b"START", (export_gui.UDP_IP, export_gui.UDP_PORT)),
+                mock.call(b"STOP", (export_gui.UDP_IP, export_gui.UDP_PORT)),
+            ],
+        )
     def test_start_calibration_resets_state_and_updates_status(self):
         app = export_gui.ExportApp.__new__(export_gui.ExportApp)
         app.btn_calibrate = mock.Mock()
@@ -442,6 +573,147 @@ class ConnectDeviceTests(unittest.TestCase):
         app.btn_start.config.assert_called_with(state=export_gui.tk.DISABLED)
         app.calibration_var.set.assert_called()
         app._append_log.assert_called()
+
+    def test_start_calibration_sends_udp_zero_once(self):
+        app = export_gui.ExportApp.__new__(export_gui.ExportApp)
+        app.btn_calibrate = mock.Mock()
+        app.btn_start = mock.Mock()
+        app.calibration_var = mock.Mock()
+        app._append_log = mock.Mock()
+        fake_sock = mock.Mock()
+
+        export_gui.sock = fake_sock
+        export_gui.calibration_session = None
+        export_gui.calibration_profile = None
+
+        app._start_calibration()
+
+        fake_sock.sendto.assert_called_once_with(b"0", (export_gui.UDP_IP, export_gui.UDP_PORT))
+
+    def test_shimmer_precheck_prefers_662e_stream_and_parses_channels(self):
+        streams = [
+            FakeLslStreamInfo("Other", labels=["A"]),
+            FakeLslStreamInfo("Shimmer_662E", labels=["GSR", "PPG_A13"]),
+        ]
+
+        result = export_gui.precheck_shimmer_lsl(
+            resolve_streams=lambda timeout: streams,
+            inlet_factory=lambda info: FakeLslInlet(info, sample=[3.2, 4.5]),
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.stream_name, "Shimmer_662E")
+        self.assertEqual(result.channel_names, ["GSR", "PPG_A13"])
+        self.assertEqual(result.sample, [3.2, 4.5])
+
+    def test_shimmer_precheck_failure_does_not_mark_ready(self):
+        result = export_gui.precheck_shimmer_lsl(resolve_streams=lambda timeout: [])
+
+        self.assertFalse(result.ok)
+        self.assertIn("No Shimmer LSL stream", result.message)
+
+    def test_on_start_does_not_call_shimmer_precheck(self):
+        app = export_gui.ExportApp.__new__(export_gui.ExportApp)
+        app.participant_entry = mock.Mock()
+        app.participant_entry.get.return_value = "P01"
+        app.btn_start = mock.Mock()
+        app.btn_stop = mock.Mock()
+        app.btn_export = mock.Mock()
+        app.btn_calibrate = mock.Mock()
+        app.export_path_var = mock.Mock()
+        app.root = mock.Mock()
+        app.root.after.side_effect = lambda _delay, callback: callback()
+        export_gui.gdx_device = object()
+        export_gui.calibration_running = False
+        export_gui.shimmer_precheck = None
+
+        class NoStartThread:
+            def __init__(self, target=None, args=None, daemon=None):
+                self.target = target
+                self.args = args
+
+            def start(self):
+                pass
+
+        with mock.patch.object(export_gui.threading, "Thread", NoStartThread):
+            with mock.patch.object(export_gui, "precheck_shimmer_lsl") as precheck:
+                app._on_start()
+
+        precheck.assert_not_called()
+
+    def test_export_data_writes_godirect_and_shimmer_sheets(self):
+        export_gui.participant_id = "P01"
+        export_gui.data_log = [
+            {
+                "Timestamp": "2026-06-14 13:00:00.000",
+                "Force (N)": 1.2,
+                "State": "屏住呼吸",
+                "State Duration (s)": None,
+            }
+        ]
+        export_gui.shimmer_data_log = [
+            {
+                "Timestamp": "2026-06-14 13:00:00.100",
+                "Elapsed (s)": 0.1,
+                "GSR": 3.2,
+                "PPG_A13": 4.5,
+            }
+        ]
+        export_gui.shimmer_channel_names = ["GSR", "PPG_A13"]
+
+        written = {}
+
+        class FakeWriter:
+            def __init__(self, path, engine=None):
+                self.path = path
+                self.engine = engine
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_to_excel(self, writer, sheet_name=None, index=False):
+            written[sheet_name] = list(self.columns)
+
+        with mock.patch.object(export_gui.pd, "ExcelWriter", FakeWriter):
+            with mock.patch.object(export_gui.pd.DataFrame, "to_excel", fake_to_excel):
+                path = export_gui.export_data()
+
+        self.assertTrue(path.endswith(".xlsx"))
+        self.assertIn("GoDirect", written)
+        self.assertIn("Shimmer", written)
+        self.assertIn("GSR", written["Shimmer"])
+
+    def test_export_data_writes_shimmer_status_when_no_samples(self):
+        export_gui.participant_id = "P01"
+        export_gui.data_log = []
+        export_gui.shimmer_data_log = []
+        export_gui.shimmer_channel_names = ["GSR"]
+        export_gui.shimmer_status_message = "Shimmer 未收到数据"
+
+        written = {}
+
+        class FakeWriter:
+            def __init__(self, path, engine=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_to_excel(self, writer, sheet_name=None, index=False):
+            written[sheet_name] = list(self.columns)
+
+        with mock.patch.object(export_gui.pd, "ExcelWriter", FakeWriter):
+            with mock.patch.object(export_gui.pd.DataFrame, "to_excel", fake_to_excel):
+                path = export_gui.export_data()
+
+        self.assertTrue(path.endswith(".xlsx"))
+        self.assertEqual(written["Shimmer"], ["Status", "Channel"])
 
 
 if __name__ == "__main__":
